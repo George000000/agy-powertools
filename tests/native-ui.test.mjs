@@ -19936,3 +19936,158 @@ test('ComposerWorkingBeam resets box on collapse, pauses offscreen, and honors a
   p.context.clearTimeout = origClearTimeout;
   p.context.__agyPowertools.dispose();
 });
+
+test('Issue #654: keepOverviewOpen skips auto-opening Overview in overlay/dropdown modes and preserves docked intent across narrow chats', async () => {
+  const p = page(true);
+  let env = null;
+  const stored = { enabled: true, keepOverviewOpen: true, pinOverview: false, keepTurnOutline: false, language: 'zh-CN' };
+  const routerListeners = new Map();
+  const calls = { overlay: [], dropdown: [], toggle: [], breakpoint: [] };
+
+  const makePanel = (id, overrides = {}) => {
+    const state = {
+      cascadeId: id,
+      presentation: 'panel',
+      breakpoint: 'medium',
+      hasContent: true,
+      hydrated: true,
+      isOpen: true,
+      overlayOpen: false,
+      isPanelVisible: true,
+      setBreakpoint(bp, targetId) {
+        calls.breakpoint.push({ bp, id: targetId });
+        state.breakpoint = bp;
+        state.isPanelVisible = bp !== 'small' && state.isOpen;
+      },
+      setOverlayOpen(v) {
+        calls.overlay.push({ id: state.cascadeId, v });
+        state.overlayOpen = v;
+      },
+      setDropdownOpen(v) {
+        calls.dropdown.push({ id: state.cascadeId, v });
+      },
+      togglePanel() {
+        calls.toggle.push(state.cascadeId);
+        state.isOpen = !state.isOpen;
+        state.isPanelVisible = state.isOpen && state.breakpoint !== 'small';
+      },
+      ...overrides
+    };
+    return state;
+  };
+
+  let ovState = makePanel('conv-wide-1', { breakpoint: 'medium', isOpen: true, isPanelVisible: true });
+  p.context.location = { pathname: '/c/conv-wide-1' };
+  p.context.__agyPanels = value => { env = value; return { Page: () => null, Sidebar: () => null, dispose() {} }; };
+  p.context.__agyNativeAdapter = {
+    wrap: el => el,
+    installPage: () => true,
+    overview: () => ovState,
+    router: () => ({
+      subscribe(eventName, fn) {
+        if (!routerListeners.has(eventName)) routerListeners.set(eventName, new Set());
+        routerListeners.get(eventName).add(fn);
+        return () => routerListeners.get(eventName)?.delete(fn);
+      }
+    }),
+    dispose() {}
+  };
+  p.context.__agyInitialSettings = { ...stored };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    if (req.method === 'settings.set') {
+      Object.assign(stored, req.settings);
+      queueMicrotask(() => p.context.__agyPowertoolsReceive?.(req.id, { ...stored }));
+      return;
+    }
+    if (req.method === 'settings.get') {
+      queueMicrotask(() => p.context.__agyPowertoolsReceive?.(req.id, { ...stored }));
+      return;
+    }
+    queueMicrotask(() => p.context.__agyPowertoolsReceive?.(req.id, {}));
+  };
+
+  const navigateTo = (nextId, nextPanel) => {
+    for (const fn of routerListeners.get('onBeforeNavigate') || []) {
+      fn({ toLocation: { pathname: `/c/${nextId}` } });
+    }
+    p.context.location.pathname = `/c/${nextId}`;
+    ovState = nextPanel;
+    for (const fn of routerListeners.get('onResolved') || []) fn();
+  };
+
+  try {
+    vm.runInContext(source, p.context);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+
+    // 1. Wide docked chat (open=true) -> narrow/split chat (breakpoint='small', pinOverview=false): must NOT open overlay
+    navigateTo('conv-narrow-1', makePanel('conv-narrow-1', {
+      breakpoint: 'small',
+      isOpen: false,
+      isPanelVisible: false
+    }));
+    assert.deepEqual(calls.overlay, []);
+    assert.deepEqual(calls.dropdown, []);
+    assert.deepEqual(calls.toggle, []);
+
+    // 2. Repeated mount in narrow chat stays suppressed; returning to a wide chat restores docked panel
+    for (const fn of routerListeners.get('onResolved') || []) fn();
+    assert.deepEqual(calls.overlay, []);
+
+    navigateTo('conv-wide-2', makePanel('conv-wide-2', {
+      breakpoint: 'medium',
+      isOpen: false,
+      isPanelVisible: false
+    }));
+    assert.deepEqual(calls.toggle, ['conv-wide-2']);
+    assert.equal(ovState.isPanelVisible, true);
+    assert.deepEqual(calls.overlay, []);
+
+    // 3. Dropdown presentation must NEVER auto-open even when pinOverview=true
+    await env.change({ pinOverview: true });
+    navigateTo('conv-dropdown-1', makePanel('conv-dropdown-1', {
+      presentation: 'dropdown',
+      breakpoint: 'small',
+      isOpen: false,
+      isPanelVisible: false
+    }));
+    assert.deepEqual(calls.dropdown, []);
+    assert.deepEqual(calls.overlay, []);
+    assert.deepEqual(calls.toggle, ['conv-wide-2']);
+
+    // 4. With pinOverview=true on small panel (isOpen=false), promotes breakpoint to 'medium' and toggles docked panel
+    navigateTo('conv-pin-small', makePanel('conv-pin-small', {
+      presentation: 'panel',
+      breakpoint: 'small',
+      isOpen: false,
+      isPanelVisible: false
+    }));
+    assert.deepEqual(calls.breakpoint, [{ bp: 'medium', id: 'conv-pin-small' }]);
+    assert.deepEqual(calls.toggle, ['conv-wide-2', 'conv-pin-small']);
+    assert.deepEqual(calls.overlay, []);
+
+    // 5. Manually closing Overview on a wide chat keeps it closed across narrow -> wide transitions
+    await env.change({ pinOverview: false });
+    ovState.isOpen = false;
+    ovState.isPanelVisible = false;
+    for (const fn of routerListeners.get('onResolved') || []) fn();
+
+    navigateTo('conv-narrow-2', makePanel('conv-narrow-2', {
+      breakpoint: 'small',
+      isOpen: false,
+      isPanelVisible: false
+    }));
+    navigateTo('conv-wide-3', makePanel('conv-wide-3', {
+      breakpoint: 'medium',
+      isOpen: false,
+      isPanelVisible: false
+    }));
+    assert.deepEqual(calls.overlay, []);
+    assert.deepEqual(calls.dropdown, []);
+    assert.deepEqual(calls.toggle, ['conv-wide-2', 'conv-pin-small']);
+    await new Promise(r => setImmediate(r));
+  } finally {
+    p.context.__agyPowertools?.dispose?.();
+  }
+});
